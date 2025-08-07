@@ -23,9 +23,37 @@ pub struct State {
 
 impl State {
     pub fn new(manager: Arc<ModelManager>) -> Self {
+        // Check for Helicone endpoint and API key from environment variables
+        let helicone_base_url = std::env::var("HELICONE_ENDPOINT").ok();
+        let helicone_api_key = std::env::var("HELICONE_API_KEY").ok();
+
+        // Construct the full Helicone trace endpoint
+        let helicone_endpoint = helicone_base_url.as_ref().map(|base_url| {
+            if base_url.ends_with("/") {
+                format!("{}v1/trace/custom/log", base_url)
+            } else {
+                format!("{}/v1/trace/custom/log", base_url)
+            }
+        });
+
+        // Log Helicone integration status
+        match (&helicone_endpoint, &helicone_api_key) {
+            (Some(endpoint), Some(_)) => tracing::info!(
+                "Helicone integration enabled: {} (with API key)",
+                endpoint
+            ),
+            (Some(endpoint), None) => tracing::info!(
+                "Helicone integration enabled: {} (no API key)",
+                endpoint
+            ),
+            (None, _) => tracing::debug!(
+                "Helicone integration disabled (no HELICONE_ENDPOINT set)"
+            ),
+        }
+
         Self {
             manager,
-            metrics: Arc::new(Metrics::default()),
+            metrics: Arc::new(Metrics::new("nv_llm", helicone_endpoint)),
         }
     }
 
@@ -111,6 +139,7 @@ impl HttpService {
     pub async fn run(&self, cancel_token: CancellationToken) -> Result<()> {
         let address = format!("{}:{}", self.host, self.port);
         tracing::info!(address, "Starting HTTP service on: {address}");
+
 
         let listener = tokio::net::TcpListener::bind(address.as_str())
             .await

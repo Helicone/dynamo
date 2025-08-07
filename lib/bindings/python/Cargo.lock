@@ -1212,6 +1212,7 @@ dependencies = [
  "rand 0.9.1",
  "rayon",
  "regex",
+ "reqwest",
  "rmp-serde",
  "serde",
  "serde_json",

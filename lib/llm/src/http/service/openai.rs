@@ -233,7 +233,16 @@ async fn completions(
             .metrics_clone()
             .create_inflight_guard(model, Endpoint::Completions, streaming);
 
-    let mut response_collector = state.metrics_clone().create_response_collector(model);
+    // Capture request data for observability
+    let request_json = serde_json::to_value(&request.inner).ok();
+    let endpoint_url = "https://api.openai.com/v1/completions".to_string();
+    
+    let mut response_collector = state.metrics_clone().create_response_collector(
+        model, 
+        &request_id, 
+        request_json,
+        endpoint_url
+    );
 
     // prepare to process any annotations
     let annotations = request.annotations();
@@ -292,6 +301,11 @@ async fn completions(
                 );
                 ErrorMessage::internal_server_error("Failed to fold completions stream")
             })?;
+
+        // Capture response content for observability
+        for choice in &response.inner.choices {
+            response_collector.observe_response_chunk(&choice.text);
+        }
 
         inflight_guard.mark_ok();
         Ok(Json(response).into_response())
@@ -456,7 +470,16 @@ async fn chat_completions(
             .metrics_clone()
             .create_inflight_guard(model, Endpoint::ChatCompletions, streaming);
 
-    let mut response_collector = state.metrics_clone().create_response_collector(model);
+    // Capture request data for observability
+    let request_json = serde_json::to_value(&request.inner).ok();
+    let endpoint_url = "https://api.openai.com/v1/chat/completions".to_string();
+    
+    let mut response_collector = state.metrics_clone().create_response_collector(
+        model, 
+        &request_id, 
+        request_json,
+        endpoint_url
+    );
 
     tracing::trace!("Issuing generate call for chat completions");
     let annotations = request.annotations();
@@ -520,6 +543,13 @@ async fn chat_completions(
                     e
                 ))
             })?;
+
+        // Capture response content for observability
+        for choice in &response.inner.choices {
+            if let Some(content) = &choice.message.content {
+                response_collector.observe_response_chunk(content);
+            }
+        }
 
         inflight_guard.mark_ok();
         Ok(Json(response).into_response())
@@ -685,7 +715,16 @@ async fn responses(
             .metrics_clone()
             .create_inflight_guard(model, Endpoint::Responses, false);
 
-    let _response_collector = state.metrics_clone().create_response_collector(model);
+    // Capture request data for observability
+    let request_json = serde_json::to_value(&request.inner).ok();
+    let endpoint_url = "https://api.openai.com/v1/responses".to_string();
+    
+    let _response_collector = state.metrics_clone().create_response_collector(
+        model, 
+        &request_id, 
+        request_json,
+        endpoint_url
+    );
 
     tracing::trace!("Issuing generate call for chat completions");
 
@@ -902,7 +941,7 @@ impl<T> From<Annotated<T>> for EventConverter<T> {
     }
 }
 
-fn process_event_converter<T: Serialize>(
+fn process_event_converter<T: Serialize + Clone>(
     annotated: EventConverter<T>,
     response_collector: &mut ResponseMetricCollector,
 ) -> Result<Event, axum::Error> {
@@ -923,8 +962,25 @@ fn process_event_converter<T: Serialize>(
 
     let mut event = Event::default();
 
-    if let Some(data) = annotated.data {
-        event = event.json_data(data)?;
+    if let Some(data) = &annotated.data {
+        // Extract response content for observability
+        if let Ok(data_value) = serde_json::to_value(data) {
+            if let Some(choices) = data_value.get("choices").and_then(|c| c.as_array()) {
+                for choice in choices {
+                    // For completions endpoint - look for "text" field
+                    if let Some(text) = choice.get("text").and_then(|t| t.as_str()) {
+                        response_collector.observe_response_chunk(text);
+                    }
+                    // For chat completions endpoint - look for delta content
+                    if let Some(delta) = choice.get("delta") {
+                        if let Some(content) = delta.get("content").and_then(|c| c.as_str()) {
+                            response_collector.observe_response_chunk(content);
+                        }
+                    }
+                }
+            }
+        }
+        event = event.json_data(data.clone())?;
     }
 
     if let Some(msg) = annotated.event {
